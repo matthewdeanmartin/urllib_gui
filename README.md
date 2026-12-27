@@ -35,19 +35,36 @@ With `pip`:
 pip install urllib_gui
 ```
 
-Install the optional update-checking integration too:
+## Run from a git clone, without installing
+
+This needs only Python and tkinter: no pip, no virtual environment and no access to PyPI.
 
 ```bash
-pip install "urllib_gui[all]"
+git clone https://github.com/matthewdeanmartin/urllib_gui.git
+cd urllib_gui
+python -m urllib_gui
 ```
 
-With `pipx`:
+No git? Use **Code > Download ZIP** on GitHub, unzip it, and run the last command in that folder.
+
+## Optional extras
+
+Extras are never installed unless you name them. There is one, `all`, which adds the update check:
 
 ```bash
 pipx install "urllib_gui[all]"
 ```
 
-## Install from source
+The app also uses `html2text`, `beautifulsoup4`, `markdownify` or `inscriptis` as extra page renderers if they are
+installed. Add them yourself:
+
+```bash
+pipx inject urllib_gui html2text
+```
+
+## Install from source with uv
+
+This needs access to PyPI.
 
 ```bash
 git clone https://github.com/matthewdeanmartin/urllib_gui.git
