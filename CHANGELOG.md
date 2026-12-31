@@ -5,7 +5,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- Inspect response headers alongside the body and stream a full download to a chosen file.
+
 ### Changed
+- Send requests from a single method and address bar. Each tab keeps its draft, progress and response. Large response previews use bounded storage under OS temp.
 - README explains how to run from a git clone with only the standard library
 
 ## [0.2.0] - 2026-07-03

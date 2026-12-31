@@ -118,6 +118,11 @@ class ResponseRecord:
     content_type: str | None
     error: str | None = None
 
+    stored_bytes: int = 0
+    body_path: Path | None = None
+    truncated: bool = False
+    download_target: Path | None = None
+
     def headers_text(self) -> str:
         """Return response headers as readable text."""
         if not self.headers:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 from urllib_gui.client import UrllibClient
 from urllib_gui.model import RequestSpec
 
@@ -35,6 +37,7 @@ class _Handler(BaseHTTPRequestHandler):
         _ = (message_format, args)
 
 
+@pytest.mark.integration
 def test_client_fetches_success_and_http_errors() -> None:
     """The urllib client should preserve normal and HTTP-error responses."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)

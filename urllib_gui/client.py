@@ -6,9 +6,13 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from concurrent.futures import Future
 from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import Any
 
+from urllib_gui.bodies import BodyStore
 from urllib_gui.model import RequestSpec, ResponseRecord
 
 
@@ -33,9 +37,14 @@ class UrllibClient:
     def __init__(self) -> None:
         """Initialize client state."""
         self.cookie_jar = CookieJar()
+        self.bodies = BodyStore()
 
-    def fetch(self, spec: RequestSpec) -> ResponseRecord:
+    def fetch(
+        self, spec: RequestSpec, destination: Path | None = None, cancelled: Callable[[], bool] = lambda: False
+    ) -> ResponseRecord:
         """Fetch a resource described by *spec*."""
+        if cancelled():
+            raise InterruptedError("Request cancelled")
         opener = self.build_opener(spec)
         request = urllib.request.Request(
             spec.normalized_url(),
@@ -49,8 +58,8 @@ class UrllibClient:
         try:
             response = opener.open(request, timeout=spec.effective_timeout())
         except urllib.error.HTTPError as error:
-            elapsed = time.perf_counter() - start
-            return self.record_from_stream(error, elapsed)
+            with error:
+                return self.record_from_stream(error, start, None, cancelled)
         except urllib.error.URLError as error:
             elapsed = time.perf_counter() - start
             return ResponseRecord(
@@ -66,8 +75,16 @@ class UrllibClient:
             )
 
         with response:
-            elapsed = time.perf_counter() - start
-            return self.record_from_stream(response, elapsed)
+            return self.record_from_stream(response, start, destination, cancelled)
+
+    def dispose_result(self, future: Future[ResponseRecord]) -> None:
+        if future.cancelled() or future.exception() is not None:
+            return
+        response = future.result()
+        if response.download_target and response.body_path:
+            response.body_path.unlink(missing_ok=True)
+        else:
+            self.bodies.release(response.body_path)
 
     def build_opener(self, spec: RequestSpec) -> urllib.request.OpenerDirector:
         handlers: list[urllib.request.BaseHandler] = []
@@ -99,11 +116,12 @@ class UrllibClient:
         context.verify_mode = ssl.CERT_NONE
         return context
 
-    @staticmethod
-    def record_from_stream(stream: Any, elapsed: float) -> ResponseRecord:
+    def record_from_stream(
+        self, stream: Any, start: float, destination: Path | None, cancelled: Callable[[], bool]
+    ) -> ResponseRecord:
         """Build a response record from a urllib response stream."""
         message = stream.info()
-        body = stream.read()
+        body, path, kept, truncated = self.bodies.capture(stream, destination, cancelled)
         encoding = detect_encoding(body, message.get_content_charset())
         status = getattr(stream, "status", None)
         reason = getattr(stream, "reason", None)
@@ -113,7 +131,11 @@ class UrllibClient:
             reason=str(reason) if reason is not None else None,
             headers=list(message.items()),
             body=body,
-            elapsed_seconds=elapsed,
+            elapsed_seconds=time.perf_counter() - start,
+            body_path=path,
+            stored_bytes=kept,
+            truncated=truncated,
+            download_target=destination,
             encoding=encoding,
             content_type=message.get_content_type(),
         )

@@ -6,6 +6,7 @@ import tkinter as tk
 import webbrowser
 from collections.abc import Callable
 from contextlib import suppress
+from tkinter import font as tkfont
 from tkinter import ttk
 from typing import TYPE_CHECKING
 
@@ -39,10 +40,10 @@ class HypertextViewer(ttk.Frame):  # pylint: disable=too-many-ancestors
         self.link_targets: dict[str, str] = {}
         self.visited_hrefs: set[str] = set()
         self._font_size = _DEFAULT_FONT_SIZE
-        self._font_family = "TkDefaultFont"
+        self._font_family = str(tkfont.nametofont("TkTextFont").actual("family"))
         self._link_foreground = "#005cc5"
         self._visited_foreground = "#800080"
-        self.text = tk.Text(self, wrap="word", undo=False, font=(self._font_family, self._font_size))
+        self.text = tk.Text(self, wrap="word", undo=False, padx=14, pady=12, font=(self._font_family, self._font_size))
         scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
         self.text.configure(yscrollcommand=scrollbar.set)
         self.text.grid(row=0, column=0, sticky="nsew")
@@ -85,6 +86,12 @@ class HypertextViewer(ttk.Frame):  # pylint: disable=too-many-ancestors
         )
         self.text.tag_configure("link", foreground=link_foreground, underline=True)
         self.text.tag_configure("visited_link", foreground=visited_foreground, underline=True)
+
+    def use_code_font(self, enabled: bool) -> None:
+        """Use a fixed-width font for structured data and raw response views."""
+        name = "TkFixedFont" if enabled else "TkTextFont"
+        self._font_family = str(tkfont.nametofont(name).actual("family"))
+        self.text.configure(font=(self._font_family, self._font_size))
 
     def zoom_in(self) -> None:
         """Increase font size by one point."""

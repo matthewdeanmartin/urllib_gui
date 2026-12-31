@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
 import sys
+import tempfile
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 
@@ -26,7 +29,7 @@ class Settings(Protocol):
 class SettingsFactory(Protocol):
     """Callable protocol for constructing settings instances."""
 
-    def __call__(self, *, dist_name: str, position: str, notify: str) -> Settings: ...
+    def __call__(self, *, dist_name: str, position: str, notify: str, cache_dir: Path) -> Settings: ...
 
 
 class AddCommand(Protocol):
@@ -96,7 +99,13 @@ UPGRADE_COMMANDS = frozenset({CHECK_UPDATES_COMMAND, UPGRADE_COMMAND})
 def settings() -> Settings:
     """Return urllib_gui's embedded update-check settings."""
     assert SettingsClass is not None
-    return SettingsClass(dist_name=DIST_NAME, position="start", notify="return-only")
+    owner = os.getuid() if hasattr(os, "getuid") else None
+    cache = Path(tempfile.gettempdir()) / (f"urllib-gui-updates-{owner}" if owner is not None else "urllib-gui-updates")
+    cache.mkdir(mode=0o700, exist_ok=True)
+    info = cache.lstat()
+    if cache.is_symlink() or (owner is not None and (info.st_uid != owner or info.st_mode & 0o077)):
+        cache = Path(tempfile.mkdtemp(prefix="urllib-gui-updates-"))
+    return SettingsClass(dist_name=DIST_NAME, position="start", notify="return-only", cache_dir=cache)
 
 
 def should_handle_upgrade_command(argv: Sequence[str]) -> bool:

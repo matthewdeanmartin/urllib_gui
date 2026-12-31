@@ -2,6 +2,8 @@
 
 import argparse
 import importlib
+from pathlib import Path
+from unittest.mock import Mock
 from typing import Protocol
 
 import pytest
@@ -126,3 +128,15 @@ def test_app_run_prints_distinct_startup_and_exit_notices(
     app.run()
 
     assert capsys.readouterr().err == "startup notice\nexit notice\n"
+
+
+def test_update_metadata_uses_os_temp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep update metadata in the same disposable location between launches."""
+    factory = Mock()
+    monkeypatch.setattr(upgrade_integration, "SettingsClass", factory)
+    monkeypatch.setattr("urllib_gui.upgrade_integration.tempfile.gettempdir", lambda: str(tmp_path))
+    upgrade_integration.settings()
+    cache = factory.call_args.kwargs["cache_dir"]
+    assert cache.parent == tmp_path and cache.is_dir()
+    upgrade_integration.settings()
+    assert factory.call_args.kwargs["cache_dir"] == cache

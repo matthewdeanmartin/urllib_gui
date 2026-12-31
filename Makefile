@@ -58,7 +58,7 @@ help:
 	@echo "  docs-check             All doc checks (docstrings + links + pydoctest)"
 	@echo "  docs-check-docstrings  interrogate docstring coverage"
 	@echo "  docs-check-pydoctest   pydoctest docstring example tests"
-	@echo "  docs-check-links       linkcheckMarkdown"
+	@echo "  docs-check-links       Validate links during a strict MkDocs build"
 	@echo "  griffe                 griffe API surface check (advisory)"
 	@echo "  build-docs             Build mkdocs documentation"
 	@echo ""
@@ -155,7 +155,7 @@ docs-check-pydoctest:
 		| grep -v "__init__" | grep -v "__main__" | grep -v "Unable to parse" || true
 
 docs-check-links:
-	@$(UV) run linkcheckMarkdown README.md || true
+	@$(UV) run mkdocs build --strict
 	@$(UV) run mdformat --check README.md CHANGELOG.md docs/*.md || true
 
 griffe:
@@ -223,18 +223,20 @@ smoke:
 	@$(UV) run bash scripts/basic_checks.sh
 
 test:
-	@$(UV) run pytest -q \
+	@$(UV) run pytest -q -m "not integration" --cov-fail-under=80 \
 		--cov=$(PACKAGE) \
 		--cov-report=html \
 		--junitxml=junit.xml \
 		--timeout=60
+	@$(UV) run pytest -q -m integration
 
 test-ci:
-	@$(UV) run pytest -q -n auto --dist=loadfile \
+	@$(UV) run pytest -q -m "not integration" --cov-fail-under=80 -n auto --dist=loadfile \
 		--cov=$(PACKAGE) \
 		--cov-report=xml \
 		--junitxml=junit.xml \
 		--timeout=60
+	@$(UV) run pytest -q -m integration
 
 tox:
 	@$(UV) run tox

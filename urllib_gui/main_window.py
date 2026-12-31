@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import shutil
 import time
 import tkinter as tk
 import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from threading import Event
 from typing import cast
 from urllib.parse import urlparse
 
@@ -29,6 +30,7 @@ from urllib_gui.model import (
 from urllib_gui.render import built_in_renderers, choose_default_engine_name
 from urllib_gui.storage import AppConfig, BookmarkStore, HistoryStore, SavedRequest, SavedRequestStore
 from urllib_gui.storage.saved_requests import json_to_spec, spec_to_json
+from urllib_gui.ui.request_panel import HTTP_METHODS
 from urllib_gui.ui import (
     BookmarksDialog,
     CookieJarDialog,
@@ -64,6 +66,12 @@ class BrowserTab:
     frame: ttk.Frame
     viewer: HypertextViewer
     state: TabState
+    headers: ttk.Treeview
+    details: ttk.Frame
+    future: Future[ResponseRecord] | None = None
+    cancel: Event | None = None
+    started: float = 0
+    draft: RequestSpec | None = None
 
 
 class MainWindow(tk.Tk):
@@ -81,8 +89,8 @@ class MainWindow(tk.Tk):
         self.renderers = built_in_renderers()
         self.tabs_by_id: dict[str, BrowserTab] = {}
         self.fetch_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="urllib_gui-fetch")
-        self.spinner_after_id: str | None = None
-        self.spinner_frame = 0
+        self.editing_tab: BrowserTab | None = None
+        self.method_var = tk.StringVar(value="GET")
         self.status_var = tk.StringVar(value="Ready")
         self.url_var = tk.StringVar()
         self.view_mode_var = tk.StringVar(value="Rendered")
@@ -97,6 +105,7 @@ class MainWindow(tk.Tk):
         self.build_drawer()
         self.build_notebook()
         self.build_statusbar()
+        self.poll_id = self.after(50, self.poll_fetches)
         self.bind_shortcuts()
         self.apply_theme()
         first_tab = self.new_tab()
@@ -116,18 +125,18 @@ class MainWindow(tk.Tk):
 
     def destroy(self) -> None:
         """Shut down the fetch executor and close stores before tearing down the window."""
-        # In-flight urllib.request calls cannot be cancelled mid-socket; cancel_futures
-        # only drops queued work. Workers may keep running until the socket times out
-        # or completes, but their results are ignored via the per-tab fetch_seq guard.
-        # TODO: a real cancellation path would require switching to a custom opener
-        # that exposes the underlying socket so we can shutdown(SHUT_RDWR) it.
-        with suppress(RuntimeError):
-            self.fetch_executor.shutdown(wait=False, cancel_futures=True)
-
+        self.progress.stop()
+        self.after_cancel(self.poll_id)
+        for tab in self.tabs_by_id.values():
+            self.discard_fetch(tab)
+            if tab.state.response:
+                self.urllib_client.bodies.release(tab.state.response.body_path)
+        self.fetch_executor.shutdown(wait=False, cancel_futures=True)
+        self.urllib_client.bodies.close()
         self.history_store.close()
         self.bookmark_store.close()
         self.saved_request_store.close()
-
+        self.update_idletasks()
         super().destroy()
 
     def build_menu(self) -> None:
@@ -219,48 +228,75 @@ class MainWindow(tk.Tk):
 
     def build_toolbar(self) -> None:
         """Build the main navigation toolbar."""
-        toolbar = ttk.Frame(self, padding=(8, 8))
-        toolbar.pack(fill="x")
-        ttk.Button(toolbar, text="Back", command=self.go_back).pack(side="left")
-        ttk.Button(toolbar, text="Forward", command=self.go_forward).pack(side="left", padx=(4, 0))
-        ttk.Button(toolbar, text="Reload", command=self.reload_current_tab).pack(side="left", padx=(4, 8))
-        self.method_label_var = tk.StringVar(value="GET")
-        self.method_indicator = ttk.Label(
-            toolbar, textvariable=self.method_label_var, width=7, anchor="center", foreground="#666666"
+        header = ttk.Frame(self, style="Header.TFrame", padding=(16, 10))
+        header.pack(fill="x")
+        ttk.Label(header, text="Request inspector", style="Header.TLabel").pack(side="left")
+        for label, action in (
+            ("Back", self.go_back),
+            ("Forward", self.go_forward),
+            ("Reload", self.reload_current_tab),
+        ):
+            ttk.Button(header, text=label, command=action).pack(side="left", padx=(8, 0))
+        ttk.Button(header, text="New tab", command=self.new_tab).pack(side="right")
+
+        request_bar = ttk.Frame(self, padding=(12, 10))
+        request_bar.pack(fill="x")
+        ttk.Label(request_bar, text="Method").pack(side="left")
+        ttk.Combobox(request_bar, values=HTTP_METHODS, width=8, textvariable=self.method_var).pack(
+            side="left", padx=(4, 12)
         )
-        self.method_indicator.pack(side="left")
-        self.url_entry = ttk.Entry(toolbar, textvariable=self.url_var)
-        self.url_entry.pack(side="left", fill="x", expand=True)
-        self.url_entry.bind("<Return>", lambda _event: self.open_url(self.url_var.get()))
-        ttk.Button(toolbar, text="Go", command=lambda: self.open_url(self.url_var.get())).pack(side="left", padx=(8, 0))
-        ttk.Button(toolbar, text="Bookmark", command=self.bookmark_current_page).pack(side="left", padx=(8, 0))
-        ttk.Button(toolbar, text="Copy urllib", command=self.copy_request_as_urllib).pack(side="left", padx=(8, 0))
-        ttk.Button(toolbar, text="Copy curl", command=self.copy_request_as_curl).pack(side="left", padx=(4, 0))
-        self.view_combo = ttk.Combobox(
-            toolbar, values=VIEW_MODES, state="readonly", textvariable=self.view_mode_var, width=10
-        )
-        self.view_combo.pack(side="left", padx=(8, 0))
-        self.view_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_view())
-        engine_names = list(self.renderers.keys())
-        self.engine_combo = ttk.Combobox(
-            toolbar, values=engine_names, state="readonly", textvariable=self.engine_var, width=18
-        )
-        self.engine_combo.pack(side="left", padx=(8, 0))
-        self.engine_combo.bind("<<ComboboxSelected>>", lambda _event: self.change_engine())
+        ttk.Label(request_bar, text="URL").pack(side="left")
+        self.url_entry = ttk.Entry(request_bar, textvariable=self.url_var)
+        self.url_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        self.url_entry.bind("<Return>", self.send_from_keyboard)
+        ttk.Button(request_bar, text="Send", style="Send.TButton", command=self.send_request).pack(side="left")
+        ttk.Button(request_bar, text="Options", command=self._toggle_drawer).pack(side="left", padx=6)
+        export = ttk.Menubutton(request_bar, text="Export")
+        menu = tk.Menu(export, tearoff=False)
+        menu.add_command(label="Copy as curl", command=self.copy_request_as_curl)
+        menu.add_command(label="Copy as Python", command=self.copy_request_as_urllib)
+        menu.add_separator()
+        menu.add_command(label="Save response body…", command=self.save_response_body)
+        menu.add_command(label="Send to file…", command=self.send_to_file)
+        export.configure(menu=menu)
+        export.pack(side="left")
 
     def build_drawer(self) -> None:
-        """Build the collapsible expanded request drawer."""
-        self.request_drawer = RequestDrawer(self, on_submit=self._on_drawer_submit)
+        self.request_drawer = RequestDrawer(self, method_var=self.method_var, url_var=self.url_var)
         self.request_drawer.pack(fill="x")
+        views = ttk.Frame(self, padding=(12, 5))
+        views.pack(fill="x")
+        ttk.Label(views, text="Response", style="Section.TLabel").pack(side="left", padx=(0, 12))
+        for mode in VIEW_MODES:
+            ttk.Radiobutton(
+                views, text=mode, variable=self.view_mode_var, value=mode, command=self.refresh_view, style="Toolbutton"
+            ).pack(side="left")
+        renderer = ttk.Combobox(
+            views, values=list(self.renderers), state="readonly", width=18, textvariable=self.engine_var
+        )
+        renderer.pack(side="right")
+        renderer.bind("<<ComboboxSelected>>", lambda _event: self.change_engine())
+        ttk.Label(views, text="Renderer").pack(side="right", padx=6)
 
-    def _on_drawer_submit(self, spec: RequestSpec) -> None:
-        """Handle Send Request from the drawer."""
-        tab = self.current_tab
-        self.url_var.set(spec.url)
-        method = spec.method.upper()
-        self.method_label_var.set(method)
-        self.method_indicator.configure(foreground="#cc3300" if method != "GET" else "#666666")
-        self.load_request(tab, spec, push_history=True)
+    def send_request(self, destination: Path | None = None) -> None:
+        spec = self.request_drawer.build_request_spec()
+        if not spec.url:
+            self.status_var.set("Enter a URL to fetch.")
+            return
+        if urlparse(spec.normalized_url()).scheme not in {"http", "https", "file"}:
+            messagebox.showwarning("Unsupported scheme", f"Unsupported URL: {spec.url}", parent=self)
+            return
+        self.load_request(self.current_tab, spec, push_history=True, destination=destination)
+
+    def send_from_keyboard(self, _event: tk.Event[tk.Misc]) -> str:
+        """Send once and consume the event before it reaches another binding."""
+        self.send_request()
+        return "break"
+
+    def send_to_file(self) -> None:
+        path = filedialog.asksaveasfilename(parent=self, title="Send request and save full response")
+        if path:
+            self.send_request(Path(path))
 
     def build_notebook(self) -> None:
         """Build the tabbed content area."""
@@ -279,6 +315,7 @@ class MainWindow(tk.Tk):
 
     def bind_shortcuts(self) -> None:
         """Bind keyboard shortcuts for common actions."""
+        self.bind("<Control-Return>", self.send_from_keyboard)
         self.bind("<Control-l>", lambda _event: self.focus_url_entry())
         self.bind("<Control-t>", lambda _event: self.new_tab())
         self.bind("<Control-w>", lambda _event: self.close_current_tab())
@@ -300,6 +337,28 @@ class MainWindow(tk.Tk):
         style = ttk.Style(self)
         if "clam" in style.theme_names():
             style.theme_use("clam")
+        dark = self.theme_var.get() == "dark"
+        surface = "#293238" if dark else "#edf2f2"
+        style.configure(".", background=surface, foreground=colors["foreground"])
+        style.configure("TButton", padding=(9, 4))
+        style.configure("Header.TFrame", background="#173f43")
+        style.configure("Header.TLabel", background="#173f43", foreground="#ffffff", font=("Segoe UI", 17, "bold"))
+        style.configure("Section.TLabel", font=("Segoe UI", 12, "bold"))
+        style.configure("Send.TButton", background="#006b70", foreground="white")
+        style.map("Send.TButton", background=[("active", "#005458")])
+        style.configure(
+            "Treeview",
+            background=colors["background"],
+            fieldbackground=colors["background"],
+            foreground=colors["foreground"],
+            rowheight=23,
+        )
+        style.map("Treeview", background=[("selected", "#275760")], foreground=[("selected", "white")])
+        style.configure("TNotebook.Tab", background=surface, foreground=colors["foreground"])
+        style.map("TNotebook.Tab", background=[("selected", colors["background"])])
+        style.configure("TEntry", fieldbackground=colors["background"])
+        style.configure("TCombobox", fieldbackground=colors["background"])
+        style.map("TCombobox", fieldbackground=[("readonly", colors["background"])])
         for tab in self.tabs_by_id.values():
             tab.viewer.apply_theme(
                 background=colors["background"],
@@ -320,7 +379,16 @@ class MainWindow(tk.Tk):
         frame = ttk.Frame(self.notebook)
         frame.pack(fill="both", expand=True)
         viewer = HypertextViewer(frame, open_link_callback=self.open_link, status_callback=self.set_hover_status)
-        viewer.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        viewer.grid(row=0, column=0, sticky="nsew")
+        details = ttk.Frame(frame, padding=(10, 10))
+        ttk.Label(details, text="Response headers", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
+        headers = ttk.Treeview(details, columns=("name", "value"), show="headings", height=8)
+        for field, title, width in (("name", "Header", 115), ("value", "Value", 165)):
+            headers.heading(field, text=title)
+            headers.column(field, width=width, anchor="w")
+        headers.pack(fill="both", expand=True)
         colors = THEMES[self.theme_var.get()]
         viewer.apply_theme(
             background=colors["background"],
@@ -328,7 +396,8 @@ class MainWindow(tk.Tk):
             link_foreground=colors["link"],
             visited_foreground=colors.get("visited", "#800080"),
         )
-        browser_tab = BrowserTab(frame=frame, viewer=viewer, state=state)
+        browser_tab = BrowserTab(frame=frame, viewer=viewer, state=state, headers=headers, details=details)
+        frame.bind("<Configure>", lambda event: self.layout_details(browser_tab, event.width))
         self.notebook.add(frame, text="New Tab")
         self.tabs_by_id[str(frame)] = browser_tab
         self.notebook.select(frame)  # type: ignore[no-untyped-call]
@@ -342,7 +411,11 @@ class MainWindow(tk.Tk):
             return
         tab_id = cast(str, self.notebook.select())  # type: ignore[no-untyped-call]
         self.notebook.forget(tab_id)
-        self.tabs_by_id.pop(tab_id, None)
+        closed = self.tabs_by_id.pop(tab_id)
+        self.discard_fetch(closed)
+        if closed.state.response:
+            self.urllib_client.bodies.release(closed.state.response.body_path)
+        closed.frame.destroy()
         self.on_tab_changed()
 
     def focus_url_entry(self) -> None:
@@ -361,12 +434,7 @@ class MainWindow(tk.Tk):
             messagebox.showwarning("Unsupported scheme", f"Unsupported URL scheme: {parsed.scheme}")
             return
         tab = self.new_tab(RequestSpec(url=normalized)) if new_tab else self.current_tab
-        if self.request_drawer._visible:
-            self.request_drawer.url_var.set(normalized)
-            request = self.request_drawer.build_request_spec()
-        else:
-            request = RequestSpec(url=normalized)
-        self.load_request(tab, request, push_history=push_history)
+        self.load_request(tab, RequestSpec(url=normalized), push_history=push_history)
 
     def open_link(self, href: str, new_tab: bool) -> None:
         """Open a rendered hyperlink and mark it visited in all tabs."""
@@ -420,14 +488,14 @@ class MainWindow(tk.Tk):
 
     def copy_request_as_urllib(self) -> None:
         """Copy the current request as urllib code."""
-        code = generate_urllib_code(self.current_tab.state.request)
+        code = generate_urllib_code(self.request_drawer.build_request_spec())
         self.clipboard_clear()
         self.clipboard_append(code)
         self.status_var.set("Copied request as urllib code.")
 
     def copy_request_as_curl(self) -> None:
         """Copy the current request as a curl command."""
-        cmd = generate_curl_command(self.current_tab.state.request)
+        cmd = generate_curl_command(self.request_drawer.build_request_spec())
         self.clipboard_clear()
         self.clipboard_append(cmd)
         self.status_var.set("Copied request as curl command.")
@@ -445,21 +513,18 @@ class MainWindow(tk.Tk):
         tab = self.current_tab
 
         def load_spec(spec: RequestSpec) -> None:
-            self.url_var.set(spec.url)
-            if self.request_drawer._visible:
-                self.request_drawer.populate_from_spec(spec)
             self.load_request(tab, spec, push_history=True)
 
         ScratchpadDialog(
             self,
             self.saved_request_store,
             on_load=load_spec,
-            current_spec=tab.state.request if tab.state.request.url else None,
+            current_spec=self.request_drawer.build_request_spec() if self.url_var.get() else None,
         )
 
     def save_request_to_scratchpad(self) -> None:
         """Save the current request to the scratchpad with a name prompt."""
-        spec = self.current_tab.state.request
+        spec = self.request_drawer.build_request_spec()
         if not spec.url:
             messagebox.showinfo("Save Request", "No active request to save.", parent=self)
             return
@@ -472,7 +537,7 @@ class MainWindow(tk.Tk):
     def save_request_to_file(self) -> None:
         """Export the current request spec to a JSON file."""
 
-        spec = self.current_tab.state.request
+        spec = self.request_drawer.build_request_spec()
         if not spec.url:
             messagebox.showinfo("Save Request", "No active request to save.", parent=self)
             return
@@ -503,9 +568,6 @@ class MainWindow(tk.Tk):
             messagebox.showerror("Open Request", f"Could not read request file:\n{exc}", parent=self)
             return
         tab = self.current_tab
-        self.url_var.set(spec.url)
-        if self.request_drawer._visible:
-            self.request_drawer.populate_from_spec(spec)
         self.load_request(tab, spec, push_history=True)
         self.status_var.set(f"Loaded request from {filename}")
 
@@ -522,10 +584,20 @@ class MainWindow(tk.Tk):
         response = tab.state.response
         if response is None:
             return
-        target = filedialog.asksaveasfilename(parent=self, title="Save response body")
+        target = filedialog.asksaveasfilename(
+            parent=self, title="Save retained prefix" if response.truncated else "Save response body"
+        )
         if not target:
             return
-        Path(target).write_bytes(response.body)
+        try:
+            if response.body_path:
+                if Path(target).resolve() != response.body_path.resolve():
+                    shutil.copyfile(response.body_path, target)
+            else:
+                Path(target).write_bytes(response.body)
+        except OSError as error:
+            messagebox.showerror("Save response", str(error), parent=self)
+            return
         self.status_var.set(f"Saved response body to {target}")
 
     def save_rendered_text(self) -> None:
@@ -600,53 +672,62 @@ class MainWindow(tk.Tk):
             self.engine_var.set(new_engine)
         self.status_var.set("Preferences saved.")
 
-    def load_request(self, tab: BrowserTab, request: RequestSpec, *, push_history: bool) -> None:
-        """Load a request into a tab off the UI thread."""
+    def load_request(
+        self, tab: BrowserTab, request: RequestSpec, *, push_history: bool, destination: Path | None = None
+    ) -> None:
+        """Start a request. Only the owning tab can accept its result."""
+        self.discard_fetch(tab)
+        if tab.state.response:
+            self.urllib_client.bodies.release(tab.state.response.body_path)
+        tab.state.response = None
+        tab.state.rendered = None
+        tab.state.source_text = ""
         tab.state.request = request
-        tab.state.fetch_seq += 1
-        seq = tab.state.fetch_seq
         tab.state.loading = True
+        tab.draft = request
+        if tab is self.current_tab:
+            self.request_drawer.populate_from_spec(request)
+            self.display_tab(tab)
         if push_history:
             if tab.state.history_index < len(tab.state.local_history) - 1:
                 tab.state.local_history = tab.state.local_history[: tab.state.history_index + 1]
             tab.state.local_history.append(request)
             tab.state.history_index = len(tab.state.local_history) - 1
-        self.begin_loading_indicator(request.normalized_url())
-        client = self.urllib_client
-        started = time.perf_counter()
-        future = self.fetch_executor.submit(client.fetch, request)
+        tab.cancel = Event()
+        tab.started = time.perf_counter()
+        tab.future = self.fetch_executor.submit(self.urllib_client.fetch, request, destination, tab.cancel.is_set)
+        if tab is self.current_tab:
+            self.refresh_status(tab)
 
-        # Marshal completion back to the Tk thread; the seq guard ignores stale results
-        # from navigations the user has since superseded.
-        def bounce(fut: Future[ResponseRecord]) -> None:
-            with suppress(RuntimeError, tk.TclError):
-                self.after(0, self.on_fetch_complete, tab, seq, request, push_history, started, fut)
+    def discard_fetch(self, tab: BrowserTab) -> None:
+        if tab.cancel:
+            tab.cancel.set()
+        if tab.future is not None:
+            tab.future.cancel()
+            tab.future.add_done_callback(self.urllib_client.dispose_result)
+            tab.future = None
 
-        future.add_done_callback(bounce)
+    def poll_fetches(self) -> None:
+        self.poll_id = self.after(50, self.poll_fetches)
+        for tab in self.tabs_by_id.values():
+            if tab.future is not None and tab.future.done():
+                future, tab.future = tab.future, None
+                self.on_fetch_complete(tab, future)
 
-    def on_fetch_complete(  # pylint: disable=too-many-arguments,too-many-positional-arguments
-        self,
-        tab: BrowserTab,
-        seq: int,
-        request: RequestSpec,
-        push_history: bool,  # pylint: disable=unused-argument
-        started: float,
-        future: Future[ResponseRecord],
-    ) -> None:
-        """Apply a fetch result to a tab, ignoring stale completions."""
-        if seq != tab.state.fetch_seq:
-            # User started a newer navigation in this tab; drop the stale result.
-            # NOTE: the worker thread cannot be cancelled mid-socket, so we just discard.
-            return
-        if str(tab.frame) not in self.tabs_by_id:
-            # Tab was closed while the fetch was in flight.
-            return
+    def on_fetch_complete(self, tab: BrowserTab, future: Future[ResponseRecord]) -> None:
+        request = tab.state.request
         tab.state.loading = False
-        self.end_loading_indicator()
         try:
             response = future.result()
+            if response.download_target and response.body_path:
+                try:
+                    response.body_path.replace(response.download_target)
+                except OSError:
+                    response.body_path.unlink(missing_ok=True)
+                    raise
+                response = replace(response, body_path=response.download_target)
         except Exception as error:  # pylint: disable=broad-except
-            elapsed = time.perf_counter() - started
+            elapsed = time.perf_counter() - tab.started
             response = ResponseRecord(
                 final_url=request.normalized_url(),
                 status=None,
@@ -659,6 +740,9 @@ class MainWindow(tk.Tk):
                 error=f"{type(error).__name__}: {error}",
             )
         tab.state.response = response
+        tab.headers.delete(*tab.headers.get_children())
+        for name, value in response.headers:
+            tab.headers.insert("", "end", values=(name, value))
         if response.error:
             tab.state.source_text = response.error
             tab.state.rendered = self.build_error_document(request, response.error)
@@ -676,42 +760,35 @@ class MainWindow(tk.Tk):
             entry = history_entry_from_response(request, response, title=tab.state.title)
             self.history_store.add_entry(entry)
         if tab is self.current_tab:
-            final = response.final_url if response.final_url else request.normalized_url()
-            self.url_var.set(final)
-            if self.request_drawer._visible:
-                self.request_drawer.url_var.set(final)
-        self.display_tab(tab)
-        status_code = response.status if response.status is not None else "ERR"
-        content_type = response.content_type or "unknown"
-        self.status_var.set(f"{status_code} {content_type} in {response.elapsed_seconds:.2f}s")
+            self.display_tab(tab)
+            self.refresh_status(tab)
 
-    def begin_loading_indicator(self, url: str) -> None:
-        """Start the indeterminate progressbar and an animated status message."""
-        try:
+    def refresh_status(self, tab: BrowserTab) -> None:
+        self.progress.stop()
+        if tab.state.loading:
+            self.progress.pack(side="right", padx=8)
             self.progress.start(80)
-        except tk.TclError:
+            self.status_var.set(f"Loading {tab.state.request.normalized_url()}")
             return
-        self.spinner_frame = 0
-        self.tick_spinner(url)
-
-    def tick_spinner(self, url: str) -> None:
-        frames = ("   ", ".  ", ".. ", "...")
-        if not any(t.state.loading for t in self.tabs_by_id.values()):
-            return
-        self.status_var.set(f"Loading {url} {frames[self.spinner_frame % len(frames)]}")
-        self.spinner_frame += 1
-        self.spinner_after_id = self.after(200, self.tick_spinner, url)
-
-    def end_loading_indicator(self) -> None:
-        """Stop the progress animation if no tab is still loading."""
-        if any(t.state.loading for t in self.tabs_by_id.values()):
-            return
-        with suppress(tk.TclError):
-            self.progress.stop()
-        if self.spinner_after_id is not None:
-            with suppress(tk.TclError):
-                self.after_cancel(self.spinner_after_id)
-            self.spinner_after_id = None
+        self.progress.pack_forget()
+        response = tab.state.response
+        if response is None:
+            self.status_var.set("Ready")
+        elif response.error:
+            self.status_var.set(response.error)
+        else:
+            status = f"{response.status or 'File'} {response.reason or ''}".strip()
+            size = f"{response.stored_bytes:,} bytes"
+            if response.truncated:
+                size += " retained · truncated"
+            if response.stored_bytes > len(response.body):
+                size += f" · preview {len(response.body):,} bytes"
+            if response.download_target:
+                size += f" · saved to {response.download_target.name}"
+            summary = f"{status}    {response.content_type}    {response.elapsed_seconds:.2f} s    {size}"
+            if response.final_url != tab.state.request.normalized_url():
+                summary += f"    → {response.final_url}"
+            self.status_var.set(summary)
 
     def build_error_document(self, request: RequestSpec, error_text: str) -> RenderedDocument:
         """Build a rendered document for request errors."""
@@ -741,16 +818,31 @@ class MainWindow(tk.Tk):
         tab.state.title = choose_tab_title(tab.state.request, response, tab.state.rendered)
         tab_title = tab.state.title[:24] if tab.state.title else "Untitled"
         self.notebook.tab(tab.frame, text=tab_title)  # type: ignore[no-untyped-call]
-        self.engine_var.set(tab.state.render_engine_name)
+        if tab is self.current_tab:
+            self.engine_var.set(tab.state.render_engine_name)
+
+    def layout_details(self, tab: BrowserTab, width: int) -> None:
+        if width >= 820 and tab.state.response and tab.state.response.headers and self.view_mode_var.get() != "Headers":
+            tab.details.grid(row=0, column=1, sticky="nsew")
+        else:
+            tab.details.grid_remove()
 
     def display_tab(self, tab: BrowserTab) -> None:
         """Display the current tab in the selected view mode."""
+        self.layout_details(tab, tab.frame.winfo_width())
         mode = self.view_mode_var.get()
+        response = tab.state.response
+        tab.viewer.use_code_font(
+            mode != "Rendered" or bool(response and response.content_type and "json" in response.content_type)
+        )
         if mode == "Rendered":
             if tab.state.rendered is not None:
                 tab.viewer.set_document(tab.state.rendered)
             else:
-                tab.viewer.set_plain_text("(nothing rendered yet)")
+                if tab.state.loading:
+                    tab.viewer.set_plain_text("Waiting for response…")
+                else:
+                    self.show_welcome(tab)
         elif mode == "Source":
             tab.viewer.set_plain_text(tab.state.source_text or "(empty response body)")
         elif mode == "Headers":
@@ -789,13 +881,13 @@ class MainWindow(tk.Tk):
 
     def sync_toolbar_from_tab(self, tab: BrowserTab) -> None:
         """Sync toolbar controls from tab state."""
-        self.url_var.set(tab.state.request.normalized_url())
+        if self.editing_tab is not tab:
+            if self.editing_tab is not None:
+                self.editing_tab.draft = self.request_drawer.build_request_spec()
+            self.editing_tab = tab
+            self.request_drawer.populate_from_spec(tab.draft or tab.state.request)
         self.engine_var.set(tab.state.render_engine_name)
-        method = tab.state.request.method.upper()
-        self.method_label_var.set(method)
-        self.method_indicator.configure(foreground="#cc3300" if method != "GET" else "#666666")
-        if self.request_drawer._visible:
-            self.request_drawer.populate_from_spec(tab.state.request)
+        self.refresh_status(tab)
 
     def _toggle_drawer(self) -> None:
         """Toggle the request options drawer."""
@@ -809,11 +901,8 @@ class MainWindow(tk.Tk):
         """Update the status bar while hovering links."""
         if href:
             self.status_var.set(href)
-        elif self.current_tab.state.response is not None:
-            response = self.current_tab.state.response
-            status_code = response.status if response.status is not None else "ERR"
-            content_type = response.content_type or "unknown"
-            self.status_var.set(f"{status_code} {content_type} in {response.elapsed_seconds:.2f}s")
+        else:
+            self.refresh_status(self.current_tab)
 
     # ------------------------------------------------------------------ zoom
 

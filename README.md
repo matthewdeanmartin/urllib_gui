@@ -4,13 +4,15 @@
 
 The current app is intentionally modest. It renders HTML into readable text, not a full browser engine. There is no JavaScript execution, no DOM inspector, and no headless automation layer. The value here is a simple GUI around `urllib`, with very little magic and very few dependencies.
 
+![The urllib-gui request inspector displaying a local release API response, its HTTP headers, status, timing, and byte count.](https://raw.githubusercontent.com/matthewdeanmartin/urllib_gui/main/docs/images/request-inspector.png)
+
 ## Current feature set
 
 - Open `http`, `https`, and `file` URLs in tabs.
 - Navigate with back, forward, reload, and open-in-new-tab flows.
 - Render HTML into readable text and follow extracted links inside the app.
 - Switch between **Rendered**, **Source**, **Headers**, and **Request** views.
-- Use the request drawer to change method, headers, body, timeout, redirects, proxy, TLS verification, cookies, and auth.
+- Use the request bar to choose a method and address. Open Options to edit headers, body, timeout, redirects, proxy, TLS verification, cookies, and auth.
 - Preview the exact request before sending it.
 - Copy the current request as generated `urllib` code or as a `curl` command.
 - Save request templates to a scratchpad or export/import them as JSON.
@@ -117,7 +119,7 @@ python -m urllib_gui https://example.com
 ## Basic browsing
 
 1. Start the app and type a URL into the location bar.
-1. Press Enter or click **Go**.
+1. Press Enter in the URL field, click **Send**, or use **Ctrl+Enter**.
 1. Use **Back**, **Forward**, and **Reload** as you would in a simple browser.
 1. Open local files with **File -> Open File**.
 
@@ -125,11 +127,10 @@ Supported schemes are currently limited to `http`, `https`, and `file`.
 
 ## Request editing
 
-Open **View -> Toggle Request Options** to show the request drawer. That drawer is where the application becomes more than a basic browser tab.
+Choose or type the HTTP method next to the address. Open **Options** to edit the current request. Closing the drawer keeps its settings.
 
 From the drawer you can:
 
-- choose standard HTTP methods or enter a custom one
 - add or remove headers, including preset groups
 - send raw text, form-urlencoded data, or JSON bodies
 - change timeouts
@@ -182,10 +183,13 @@ The app includes a few persistence and export tools:
 - **Request files** can be exported to JSON and loaded back later.
 - **Copy as urllib Code** generates a Python snippet.
 - **Copy as curl** generates a best-effort `curl` equivalent.
-- **Save Response Body As...** writes raw bytes to disk.
+- **Export → Save response body** writes the retained bytes. A truncated response is labeled in the status bar and save dialog.
+- **Export → Send to file** prompts for a destination before sending. The full body is streamed once and replaces the chosen file only after a successful transfer.
 - **Save Rendered Text As...** writes the rendered text view to disk.
 
 ## Preferences and stored data
+
+Each response has a 128 KiB in-memory preview. Larger responses can use up to 8 MiB each in a private session directory under OS temp, with a shared 32 MiB disk budget. When either limit is reached, reading stops and the status shows the retained byte count. Sending a new request or closing the tab releases its temporary file. Closing the window removes the session directory. Explicit downloads use the chosen destination’s directory for staging. The optional update checker keeps its version metadata under OS temp.
 
 Preferences are stored under `~/.urllib_gui/`, alongside the app's local data files:
 

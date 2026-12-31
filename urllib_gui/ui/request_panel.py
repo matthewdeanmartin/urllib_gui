@@ -10,7 +10,7 @@ from tkinter import ttk
 
 from urllib_gui.model import AuthSpec, RequestSpec, format_request_preview
 
-HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "Custom..."]
+HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 
 HEADER_PRESETS: dict[str, list[tuple[str, str]]] = {
     "Browser-ish": [
@@ -147,6 +147,7 @@ class BodyEditor(ttk.Frame):  # pylint: disable=too-many-ancestors
     def __init__(self, master: tk.Misc) -> None:
         super().__init__(master)
         self.body_type_var = tk.StringVar(value="raw")
+        self.original_body: bytes | None = None
 
         top = ttk.Frame(self)
         ttk.Label(top, text="Body", font=("TkDefaultFont", 9, "bold")).pack(side="left")
@@ -169,14 +170,16 @@ class BodyEditor(ttk.Frame):  # pylint: disable=too-many-ancestors
         self.columnconfigure(0, weight=1)
 
     def get_body(self) -> bytes | None:
-        raw = self.text.get("1.0", "end-1c").strip()
+        raw = self.text.get("1.0", "end-1c")
+        if self.body_type_var.get() == "raw" and self.original_body is not None and not self.text.edit_modified():
+            return self.original_body
         if not raw:
             return None
         body_type = self.body_type_var.get()
         if body_type == "form-urlencoded":
             pairs = urllib.parse.parse_qsl(raw, keep_blank_values=True)
             return urllib.parse.urlencode(pairs).encode()
-        return raw.encode("utf-8", errors="replace")
+        return raw.encode("utf-8")
 
     def get_content_type_header(self) -> tuple[str, str] | None:
         body_type = self.body_type_var.get()
@@ -187,9 +190,11 @@ class BodyEditor(ttk.Frame):  # pylint: disable=too-many-ancestors
         return None
 
     def set_body(self, body: bytes | None) -> None:
+        self.original_body = body
         self.text.delete("1.0", "end")
         if body:
-            self.text.insert("1.0", body.decode("utf-8", errors="replace"))
+            self.text.insert("1.0", body.decode("utf-8", errors="backslashreplace"))
+        self.text.edit_modified(False)
 
 
 class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
@@ -200,9 +205,14 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
         master: tk.Misc,
         *,
         on_submit: Callable[[RequestSpec], None] | None = None,
+        method_var: tk.StringVar | None = None,
+        url_var: tk.StringVar | None = None,
     ) -> None:
         super().__init__(master)
         self.on_submit = on_submit
+        self.shared_bar = url_var is not None
+        self.method_var = method_var or tk.StringVar(value="GET")
+        self.url_var = url_var or tk.StringVar()
         self._visible = False
 
         self.toggle_var = tk.BooleanVar(value=False)
@@ -213,7 +223,8 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
             command=self._toggle,
             style="Toolbutton",
         )
-        self.toggle_btn.pack(anchor="w", padx=8, pady=(4, 0))
+        if not self.shared_bar:
+            self.toggle_btn.pack(anchor="w", padx=8, pady=(4, 0))
 
         self._panel = ttk.Frame(self, relief="sunken", borderwidth=1)
 
@@ -233,7 +244,8 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
 
         btn_row = ttk.Frame(panel)
         btn_row.pack(fill="x", padx=4, pady=(0, 4))
-        ttk.Button(btn_row, text="Send Request", command=self._send).pack(side="left")
+        if not self.shared_bar:
+            ttk.Button(btn_row, text="Send Request", command=self._send).pack(side="left")
         ttk.Button(btn_row, text="Refresh Preview", command=self._refresh_preview).pack(side="left", padx=(8, 0))
         ttk.Button(btn_row, text="Reset", command=self._reset).pack(side="right")
 
@@ -241,28 +253,9 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
         tab = ttk.Frame(notebook, padding=8)
         notebook.add(tab, text="Basic")
 
-        self.method_var = tk.StringVar(value="GET")
-        self.custom_method_var = tk.StringVar(value="")
-        self.url_var = tk.StringVar(value="")
-
-        method_row = ttk.Frame(tab)
-        method_row.pack(fill="x", pady=(0, 4))
-        ttk.Label(method_row, text="Method:", width=10, anchor="e").pack(side="left")
-        self.method_combo = ttk.Combobox(
-            method_row,
-            values=HTTP_METHODS,
-            textvariable=self.method_var,
-            state="readonly",
-            width=14,
-        )
-        self.method_combo.pack(side="left", padx=(4, 0))
-        self.custom_method_entry = ttk.Entry(method_row, textvariable=self.custom_method_var, width=14)
-        self.method_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_method_changed())
-
-        url_row = ttk.Frame(tab)
-        url_row.pack(fill="x", pady=(0, 4))
-        ttk.Label(url_row, text="URL:", width=10, anchor="e").pack(side="left")
-        ttk.Entry(url_row, textvariable=self.url_var).pack(side="left", padx=(4, 0), fill="x", expand=True)
+        if not self.shared_bar:
+            ttk.Combobox(tab, values=HTTP_METHODS, textvariable=self.method_var).pack(fill="x")
+            ttk.Entry(tab, textvariable=self.url_var).pack(fill="x")
 
         self.redirect_var = tk.StringVar(value="Follow redirects")
         redirect_row = ttk.Frame(tab)
@@ -281,13 +274,6 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
         ua_row.pack(fill="x", pady=(0, 4))
         ttk.Label(ua_row, text="User-Agent:", width=10, anchor="e").pack(side="left")
         ttk.Entry(ua_row, textvariable=self.user_agent_var).pack(side="left", padx=(4, 0), fill="x", expand=True)
-
-    def _on_method_changed(self) -> None:
-        if self.method_var.get() == "Custom...":
-            self.custom_method_entry.pack(side="left", padx=(4, 0))
-            self.custom_method_entry.focus_set()
-        else:
-            self.custom_method_entry.pack_forget()
 
     def _build_headers_tab(self, notebook: ttk.Notebook) -> None:
         tab = ttk.Frame(notebook, padding=8)
@@ -435,8 +421,6 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
 
     def _reset(self) -> None:
         self.method_var.set("GET")
-        self.custom_method_var.set("")
-        self.custom_method_entry.pack_forget()
         self.redirect_var.set("Follow redirects")
         self.user_agent_var.set("urllib_gui/0.1")
         self.headers_editor.clear_rows()
@@ -476,8 +460,7 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
         url = self.url_var.get().strip()
 
         method = self.method_var.get()
-        if method == "Custom...":
-            method = self.custom_method_var.get().strip().upper() or "GET"
+        method = method.strip().upper() or "GET"
 
         headers = self.headers_editor.get_headers()
         ct_header = self.body_editor.get_content_type_header()
@@ -527,7 +510,7 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
             timeout=timeout,
             follow_redirects=follow_redirects,
             verify_tls=verify_tls,
-            proxy=proxy if proxy else None,
+            proxy=proxy,
             user_agent=user_agent,
             cookies_enabled=cookies_enabled,
             auth=auth,
@@ -536,14 +519,8 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
     def populate_from_spec(self, spec: RequestSpec) -> None:
         """Load drawer fields from an existing RequestSpec."""
         self.url_var.set(spec.url)
-        method = spec.method.upper()
-        if method in HTTP_METHODS:
-            self.method_var.set(method)
-        else:
-            self.method_var.set("Custom...")
-            self.custom_method_var.set(method)
-            self._on_method_changed()
-
+        self.method_var.set(spec.normalized_method())
+        self.body_editor.body_type_var.set("raw")
         self.redirect_var.set("Follow redirects" if spec.follow_redirects else "Do not follow")
         self.user_agent_var.set(spec.user_agent or "urllib_gui/0.1")
         self.headers_editor.set_headers(spec.headers)
@@ -555,7 +532,14 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
         self.verify_tls_var.set(spec.verify_tls)
         self.cookies_var.set(spec.cookies_enabled)
 
-        if spec.proxy:
+        self.proxy_url_var.set("")
+        self.auth_username_var.set("")
+        self.auth_password_var.set("")
+        self.auth_token_var.set("")
+        self.auth_header_var.set("")
+        if spec.proxy == "":
+            self.proxy_mode_var.set("No proxy")
+        elif spec.proxy:
             self.proxy_mode_var.set("Manual")
             self.proxy_url_var.set(spec.proxy)
         else:
@@ -573,3 +557,7 @@ class RequestDrawer(ttk.Frame):  # pylint: disable=too-many-ancestors
         elif spec.auth.scheme == "header":
             self.auth_scheme_var.set("Custom header")
             self.auth_header_var.set(spec.auth.header_value or "")
+
+        self._on_auth_changed()
+        self._on_proxy_mode_changed()
+        self._on_tls_changed()
